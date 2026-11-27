@@ -87,6 +87,10 @@ class AuditMongoIndexConfiguration {
                     "finishes the build on its own; the next start verifies it. ({})",
                 mongo.collection, e.message
             )
+            // The timeout is expected; anything else that failed alongside it is not.
+            e.suppressed.forEach {
+                log.warn("Could not reconcile the CAS audit collection [{}] indexes", mongo.collection, it)
+            }
         } catch (e: Exception) {
             log.warn(
                 "Could not index the CAS audit collection [{}]. Authentication throttling will scan the " +

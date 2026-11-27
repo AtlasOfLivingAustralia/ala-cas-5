@@ -63,8 +63,22 @@ class AuditMongoIndexService(
             log.info("Creating CAS audit collection [{}]", collectionName)
             mongoTemplate.createCollection(collectionName)
         }
-        ensureThrottleIndex()
-        ensureRetentionIndex()
+        // Each step runs even if the other fails. A socket timeout while building the throttle
+        // index over a large collection must not leave retention unreconciled, e.g. a TTL index
+        // still purging records after retention was turned off. The first failure is rethrown,
+        // with the others attached as suppressed, for the caller to log.
+        val failures = listOf(::ensureThrottleIndex, ::ensureRetentionIndex).mapNotNull { step ->
+            try {
+                step()
+                null
+            } catch (e: Exception) {
+                e
+            }
+        }
+        failures.firstOrNull()?.let { first ->
+            failures.drop(1).forEach(first::addSuppressed)
+            throw first
+        }
         val names = indexNames()
         log.info("Indexes on CAS audit collection [{}] are now {}", collectionName, names)
         return names
@@ -89,16 +103,42 @@ class AuditMongoIndexService(
 
     private fun indexNames(): List<String> = indexes().mapNotNull { it.getString("name") }
 
+    /**
+     * Whether the throttle query can use this index, visibility aside: the same keys in the same
+     * order (`Document` equality ignores order, and an index that starts with the time range does
+     * not narrow to one client first), no partial filter, which could leave out the
+     * authentication failures the query looks for, and the simple collation the query runs with.
+     */
+    private fun servesThrottleQuery(index: Document): Boolean =
+        normalisedKeys(index).entries.toList() == THROTTLE_INDEX_KEYS.entries.toList() &&
+            index["partialFilterExpression"] == null &&
+            ((index["collation"] as? Document)?.getString("locale") ?: "simple") == "simple"
+
     private fun ensureThrottleIndex() {
         val existing = indexes()
-        if (existing.any { normalisedKeys(it) == THROTTLE_INDEX_KEYS }) {
+        val serving = existing.filter(::servesThrottleQuery)
+        if (serving.any { it["hidden"] != true }) {
             log.debug("Index {} already exists on [{}]", THROTTLE_INDEX_KEYS, collectionName)
             return
         }
+        serving.firstOrNull()?.let { hidden ->
+            // The query planner ignores a hidden index, and Mongo refuses to create a second one
+            // with the same keys and options. Unhiding it is a metadata change, with no rebuild.
+            val name = hidden.getString("name")
+            log.warn("Unhiding index [{}] on [{}]: the authentication throttle needs it", name, collectionName)
+            mongoTemplate.executeCommand(
+                Document("collMod", collectionName)
+                    .append("index", Document("name", name).append("hidden", false))
+            )
+            return
+        }
         if (existing.any { it.getString("name") == THROTTLE_INDEX_NAME }) {
-            // Same name, different keys. Mongo refuses to recreate an index under a name that
-            // is already taken, so the stale one has to go first.
-            log.info("Dropping index [{}] on [{}] because its keys have changed", THROTTLE_INDEX_NAME, collectionName)
+            // Our name, but an index the throttle query cannot use. Mongo refuses to recreate an
+            // index under a name that is already taken, so the stale one has to go first.
+            log.info(
+                "Dropping index [{}] on [{}] because it cannot serve the throttle query",
+                THROTTLE_INDEX_NAME, collectionName
+            )
             collection().dropIndex(THROTTLE_INDEX_NAME)
         }
         log.info("Creating index [{}] {} on [{}]", THROTTLE_INDEX_NAME, THROTTLE_INDEX_KEYS, collectionName)
