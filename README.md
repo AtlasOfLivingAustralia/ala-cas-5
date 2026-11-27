@@ -127,6 +127,10 @@ background thread: building the index over a collection of millions of audit rec
 seconds, and CAS should be serving logins in the meantime. If it cannot finish, the next start
 retries.
 
+An index that is already there is reused only if the throttle query can use it: the same keys in
+the same order, not partial and with the simple collation. A hidden one is made visible again.
+The retention index is reconciled even if building the throttle index fails.
+
 | Property | Default | Meaning |
 | --- | --- | --- |
 | `ala.audit.mongo.indexes-enabled` | `true` | Index the audit collection on start up |

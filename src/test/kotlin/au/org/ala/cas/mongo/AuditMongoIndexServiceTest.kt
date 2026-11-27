@@ -6,15 +6,21 @@ import au.org.ala.cas.mongo.AuditMongoIndexService.Companion.THROTTLE_INDEX_NAME
 import au.org.ala.cas.mongo.AuditMongoIndexService.Companion.TTL_INDEX_NAME
 import au.org.ala.cas.AlaCasProperties
 import com.mongodb.ConnectionString
+import com.mongodb.MongoSocketReadTimeoutException
+import com.mongodb.ServerAddress
 import com.mongodb.client.MongoClient
 import com.mongodb.client.MongoClients
+import com.mongodb.client.MongoCollection
+import com.mongodb.client.model.IndexOptions
 import org.apereo.cas.authentication.CasSSLContext
 import org.apereo.cas.configuration.CasConfigurationProperties
 import org.apereo.inspektr.audit.AuditActionContext
 import org.bson.Document
+import org.bson.conversions.Bson
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -29,6 +35,7 @@ import org.springframework.data.mongodb.core.query.Query
 import org.testcontainers.DockerClientFactory
 import org.testcontainers.containers.MongoDBContainer
 import org.testcontainers.utility.DockerImageName
+import java.net.SocketTimeoutException
 import java.util.Date
 import java.util.concurrent.TimeUnit
 
@@ -265,6 +272,122 @@ class AuditMongoIndexServiceTest {
 
         assertEquals(doubleKeys, index(collection, THROTTLE_INDEX_NAME)!!["key"])
         assertEquals(2, indexes(collection).size)
+    }
+
+    /**
+     * A socket timeout while building the throttle index over a large collection must not stop
+     * retention from being reconciled: here a TTL index would go on purging records after
+     * retention was turned off. The failure still reaches the caller, which logs it.
+     */
+    @Test
+    fun `reconciles retention even when the throttle index build times out`() {
+        val collection = collectionName("timeout")
+        service(collection, retentionDays = 30).ensureIndexes()
+        mongoTemplate.getCollection(collection).dropIndex(THROTTLE_INDEX_NAME)
+
+        val failure = try {
+            AuditMongoIndexService(timingOutThrottleBuild(), collection, 0).ensureIndexes()
+            null
+        } catch (e: MongoSocketReadTimeoutException) {
+            e
+        }
+
+        assertNotNull("the throttle index failure must reach the caller", failure)
+        assertNull("retention is off, so the TTL index must be gone", index(collection, TTL_INDEX_NAME))
+    }
+
+    /**
+     * Key order matters in a compound index: one that starts with the time range does not narrow
+     * to one client first. `Document` equality ignores order, so it cannot be the comparison.
+     */
+    @Test
+    fun `does not take an index with the keys in the other order for the throttle index`() {
+        val reversed = Document(FIELD_WHEN_ACTION_WAS_PERFORMED, -1).append(FIELD_CLIENT_IP_ADDRESS, 1)
+
+        // Under our name: replaced.
+        val ours = collectionName("order_ours")
+        mongoTemplate.createCollection(ours)
+        mongoTemplate.getCollection(ours).createIndex(reversed, IndexOptions().name(THROTTLE_INDEX_NAME))
+        service(ours).ensureIndexes()
+        assertThrottleKeys(ours, THROTTLE_INDEX_NAME)
+        assertEquals(2, indexes(ours).size)
+
+        // Under another name: left alone, and ours created next to it.
+        val foreign = collectionName("order_foreign")
+        mongoTemplate.createCollection(foreign)
+        mongoTemplate.getCollection(foreign).createIndex(reversed, IndexOptions().name("by_hand"))
+        service(foreign).ensureIndexes()
+        assertThrottleKeys(foreign, THROTTLE_INDEX_NAME)
+        assertEquals(3, indexes(foreign).size)
+    }
+
+    /**
+     * The query planner ignores a hidden index, and Mongo refuses to create another one with the
+     * same keys, so it is unhidden in place rather than rebuilt.
+     */
+    @Test
+    fun `unhides a hidden index with the throttle keys`() {
+        val collection = collectionName("hidden")
+        mongoTemplate.createCollection(collection)
+        mongoTemplate.getCollection(collection).createIndex(
+            Document(FIELD_CLIENT_IP_ADDRESS, 1).append(FIELD_WHEN_ACTION_WAS_PERFORMED, -1),
+            IndexOptions().name("by_hand").hidden(true)
+        )
+
+        service(collection).ensureIndexes()
+
+        assertNotEquals(true, index(collection, "by_hand")!!["hidden"])
+        assertEquals(2, indexes(collection).size)
+        val plan = explainThrottleQuery(collection)
+        assertTrue("expected by_hand to be used but got: $plan", plan.contains("by_hand"))
+    }
+
+    /** A partial index can leave out the authentication failures the throttle query looks for. */
+    @Test
+    fun `does not take a partial index for the throttle index`() {
+        val collection = collectionName("partial")
+        mongoTemplate.createCollection(collection)
+        mongoTemplate.getCollection(collection).createIndex(
+            Document(FIELD_CLIENT_IP_ADDRESS, 1).append(FIELD_WHEN_ACTION_WAS_PERFORMED, -1),
+            IndexOptions().name(THROTTLE_INDEX_NAME)
+                .partialFilterExpression(Document("actionPerformed", "AUTHENTICATION_SUCCESS"))
+        )
+
+        service(collection).ensureIndexes()
+
+        val throttle = index(collection, THROTTLE_INDEX_NAME)!!
+        assertNull(throttle["partialFilterExpression"])
+        assertThrottleKeys(collection, THROTTLE_INDEX_NAME)
+        assertEquals(2, indexes(collection).size)
+    }
+
+    /** Compares keys in order, which `Document` equality does not. */
+    private fun assertThrottleKeys(collection: String, name: String) {
+        val keys = index(collection, name)!!["key"] as Document
+        assertEquals(
+            listOf(FIELD_CLIENT_IP_ADDRESS to 1, FIELD_WHEN_ACTION_WAS_PERFORMED to -1),
+            keys.entries.map { (field, value) -> field to (value as Number).toInt() }
+        )
+    }
+
+    /**
+     * The same database, but the throttle index build fails the way it does on a large
+     * collection: with the client's socket read timeout.
+     */
+    private fun timingOutThrottleBuild(): MongoTemplate = object : MongoTemplate(mongoTemplate.mongoDatabaseFactory) {
+        override fun getCollection(collectionName: String): MongoCollection<Document> {
+            val real = super.getCollection(collectionName)
+            return object : MongoCollection<Document> by real {
+                override fun createIndex(keys: Bson, indexOptions: IndexOptions): String =
+                    if (indexOptions.name == THROTTLE_INDEX_NAME) {
+                        throw MongoSocketReadTimeoutException(
+                            "Timeout while receiving message", ServerAddress(), SocketTimeoutException("Read timed out")
+                        )
+                    } else {
+                        real.createIndex(keys, indexOptions)
+                    }
+            }
+        }
     }
 
     private fun expireAfterSeconds(collection: String): Long? =
