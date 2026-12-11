@@ -14,7 +14,7 @@
     <artifactId>cas</artifactId>
     <packaging>war</packaging>
     <!-- Version should ${cas.version}-${ala.build.version}(-SNAPSHOT)? -->
-    <version>6.5.6-5</version>
+    <version>6.5.6-6</version>
 
     <name>ALA CAS</name>
     <description>ALA Central Authentication Service</description>
@@ -454,6 +454,13 @@
         <dependency>
             <groupId>org.mongodb</groupId>
             <artifactId>mongodb-driver-sync</artifactId>
+        </dependency>
+        <!-- MongoDbConnectionFactory, used to index the audit repository. Pulled in transitively by
+             the Mongo registries above, but only at runtime scope, so declare it to compile against. -->
+        <dependency>
+            <groupId>org.apereo.cas</groupId>
+            <artifactId>cas-server-support-mongo-core</artifactId>
+            <version>${cas.version}</version>
         </dependency>
         <dependency>
             <groupId>org.apereo.cas</groupId>
@@ -901,6 +908,12 @@
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>mysql</artifactId>
+            <version>1.21.3</version>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>mongodb</artifactId>
             <version>1.21.3</version>
             <scope>test</scope>
         </dependency>
